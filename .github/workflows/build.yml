@@ -1,0 +1,1180 @@
+name: Build Pure Native Calculator APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PROJECT_DIR: native-calculator
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle 8.5
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.5
+
+      - name: Create Gradle wrapper (8.5)
+        run: |
+          mkdir -p "$PROJECT_DIR"
+          cd "$PROJECT_DIR"
+          echo "rootProject.name = 'PureNativeCalculator'" > settings.gradle
+          gradle wrapper --gradle-version 8.5 --distribution-type bin
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.jar
+          test -f gradle/wrapper/gradle-wrapper.properties
+
+      - name: Write Gradle project files
+        run: |
+          cd "$PROJECT_DIR"
+          mkdir -p app/src/main/java/com/pizzaapps/purecalculator
+          cat > settings.gradle <<'SETTINGS_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "PureNativeCalculator"
+          include ':app'
+          SETTINGS_EOF
+          cat > build.gradle <<'ROOT_EOF'
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          ROOT_EOF
+          cat > app/build.gradle <<'APP_EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.pizzaapps.purecalculator'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.pizzaapps.purecalculator"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0.0"
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies {
+              // Pure native Android framework only (no external libraries).
+          }
+          APP_EOF
+          cat > gradle.properties <<'PROPS_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          PROPS_EOF
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "sdk.dir=$SDK_DIR" > local.properties
+
+      - name: Write AndroidManifest.xml
+        run: |
+          cd "$PROJECT_DIR"
+          cat > app/src/main/AndroidManifest.xml <<'MANIFEST_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.VIBRATE" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Calculator"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait"
+                      android:windowSoftInputMode="stateAlwaysHidden"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+
+          </manifest>
+          MANIFEST_EOF
+
+      - name: Write native MainActivity.java
+        run: |
+          cd "$PROJECT_DIR"
+          cat > app/src/main/java/com/pizzaapps/purecalculator/MainActivity.java <<'JAVA_EOF'
+          package com.pizzaapps.purecalculator;
+
+          import android.animation.Animator;
+          import android.animation.AnimatorListenerAdapter;
+          import android.animation.ValueAnimator;
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.ColorDrawable;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.AudioManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.speech.tts.TextToSpeech;
+          import android.text.Editable;
+          import android.text.InputFilter;
+          import android.text.InputType;
+          import android.text.SpannableString;
+          import android.text.Spanned;
+          import android.text.TextUtils;
+          import android.text.TextWatcher;
+          import android.text.style.ForegroundColorSpan;
+          import android.util.TypedValue;
+          import android.view.ContextThemeWrapper;
+          import android.view.Gravity;
+          import android.view.HapticFeedbackConstants;
+          import android.view.Menu;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.view.animation.LinearInterpolator;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.PopupMenu;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.math.BigDecimal;
+          import java.math.MathContext;
+          import java.math.RoundingMode;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+
+              private static final int GREEN = 0xFF84CC16;
+              private static final long SPLASH_HOLD_MS = 1500L;
+              private static final long SPLASH_FADE_MS = 300L;
+              private static final int[] THEME_COLORS = {0xFFFF6B00, 0xFF2563EB, 0xFF7C3AED, 0xFF059669};
+              private static final String[] THEME_NAMES = {"Orange", "Blue", "Purple", "Green"};
+              private static final String OPS = "+\u2212\u00D7\u00F7";
+              private static final String PALETTE = "\uD83C\uDFA8";
+
+              private static final int T_NUM = 0;
+              private static final int T_OP = 1;
+              private static final int T_FUNC = 2;
+              private static final int T_EQ = 3;
+              private static final int T_THEME = 4;
+
+              private static final class KeyInfo {
+                  final TextView view;
+                  final int type;
+                  final String label;
+
+                  KeyInfo(TextView view, int type, String label) {
+                      this.view = view;
+                      this.type = type;
+                      this.label = label;
+                  }
+              }
+
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private final List<KeyInfo> keys = new ArrayList<>();
+
+              private SharedPreferences prefs;
+              private AudioManager audio;
+              private TextToSpeech tts;
+              private boolean ttsReady = false;
+
+              private boolean dark = false;
+              private boolean soundOn = true;
+              private boolean vibrationOn = true;
+              private int themeIndex = 0;
+
+              private FrameLayout rootFrame;
+              private LinearLayout column;
+              private FrameLayout displayBox;
+              private EditText display;
+              private TextView speaker;
+              private TextView preview;
+              private TextView menuBtn;
+              private FrameLayout splash;
+
+              private boolean splashRemoved = false;
+              private boolean splashFading = false;
+              private boolean justEvaluated = false;
+              private float lastSp = -1f;
+
+              private final InputFilter sanitizer = (source, start, end, dest, dstart, dend) -> {
+                  StringBuilder sb = new StringBuilder();
+                  boolean changed = false;
+                  for (int i = start; i < end; i++) {
+                      char c = source.charAt(i);
+                      char m = mapChar(c);
+                      if (m == 0) {
+                          changed = true;
+                          continue;
+                      }
+                      if (m != c) {
+                          changed = true;
+                      }
+                      sb.append(m);
+                  }
+                  return changed ? sb.toString() : null;
+              };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+                  prefs = getSharedPreferences("pure_calc_prefs", MODE_PRIVATE);
+                  dark = prefs.getBoolean("dark", false);
+                  soundOn = prefs.getBoolean("sound", true);
+                  vibrationOn = prefs.getBoolean("vibration", true);
+                  themeIndex = Math.max(0, Math.min(THEME_COLORS.length - 1, prefs.getInt("theme", 0)));
+                  audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+
+                  buildUi();
+                  applyTheme();
+                  onExpressionChanged();
+                  initTts();
+                  showSplash();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus && splashRemoved && display != null) {
+                      display.setCursorVisible(true);
+                      display.requestFocus();
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  try {
+                      if (tts != null) {
+                          tts.stop();
+                          tts.shutdown();
+                      }
+                  } catch (Throwable ignored) {
+                  }
+                  super.onDestroy();
+              }
+
+              private int dp(float v) {
+                  return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+              }
+
+              private static int blend(int base, int over, float a) {
+                  int r = Math.round(Color.red(base) * (1f - a) + Color.red(over) * a);
+                  int g = Math.round(Color.green(base) * (1f - a) + Color.green(over) * a);
+                  int b = Math.round(Color.blue(base) * (1f - a) + Color.blue(over) * a);
+                  return Color.rgb(r, g, b);
+              }
+
+              private GradientDrawable roundBg(int color, float radiusDp) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setShape(GradientDrawable.RECTANGLE);
+                  g.setColor(color);
+                  g.setCornerRadius(dp(radiusDp));
+                  return g;
+              }
+
+              private static char mapChar(char c) {
+                  if ((c >= '0' && c <= '9') || c == '.' || c == '+' || c == '%') {
+                      return c;
+                  }
+                  if (c == '\u2212' || c == '-') {
+                      return '\u2212';
+                  }
+                  if (c == '\u00D7' || c == '*' || c == 'x' || c == 'X') {
+                      return '\u00D7';
+                  }
+                  if (c == '\u00F7' || c == '/') {
+                      return '\u00F7';
+                  }
+                  return 0;
+              }
+
+              private static boolean isOpChar(char c) {
+                  return OPS.indexOf(c) >= 0;
+              }
+
+              private static boolean isNumChar(char c) {
+                  return (c >= '0' && c <= '9') || c == '.';
+              }
+
+              /* ---------------------------------------------------------------- UI */
+
+              private void buildUi() {
+                  rootFrame = new FrameLayout(this);
+                  column = new LinearLayout(this);
+                  column.setOrientation(LinearLayout.VERTICAL);
+                  rootFrame.addView(column, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  LinearLayout top = new LinearLayout(this);
+                  top.setOrientation(LinearLayout.HORIZONTAL);
+                  top.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+                  top.setPadding(0, 0, dp(8), 0);
+                  menuBtn = new TextView(this);
+                  menuBtn.setText("\u22EE");
+                  menuBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f);
+                  menuBtn.setGravity(Gravity.CENTER);
+                  menuBtn.setClickable(true);
+                  menuBtn.setOnClickListener(v -> showMainMenu());
+                  top.addView(menuBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
+                  column.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+
+                  displayBox = new FrameLayout(this);
+                  display = new EditText(this);
+                  display.setBackground(null);
+                  display.setPadding(dp(44), 0, 0, 0);
+                  display.setIncludeFontPadding(false);
+                  display.setGravity(Gravity.BOTTOM | Gravity.END);
+                  display.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  display.setSingleLine(false);
+                  display.setHorizontallyScrolling(false);
+                  display.setShowSoftInputOnFocus(false);
+                  display.setCursorVisible(true);
+                  display.setTextSize(TypedValue.COMPLEX_UNIT_SP, 44f);
+                  lastSp = 44f;
+                  display.setFilters(new InputFilter[]{sanitizer});
+                  display.addTextChangedListener(new TextWatcher() {
+                      @Override
+                      public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+                      }
+
+                      @Override
+                      public void onTextChanged(CharSequence s, int start, int before, int count) {
+                      }
+
+                      @Override
+                      public void afterTextChanged(Editable s) {
+                          onExpressionChanged();
+                      }
+                  });
+                  displayBox.addView(display, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  speaker = new TextView(this);
+                  speaker.setText("\uD83D\uDD0A");
+                  speaker.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+                  speaker.setGravity(Gravity.CENTER);
+                  speaker.setClickable(true);
+                  speaker.setVisibility(View.INVISIBLE);
+                  speaker.setOnClickListener(v -> speakNow());
+                  displayBox.addView(speaker, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.TOP | Gravity.START));
+
+                  LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+                  dlp.setMargins(dp(20), 0, dp(20), 0);
+                  column.addView(displayBox, dlp);
+
+                  preview = new TextView(this);
+                  preview.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+                  preview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
+                  preview.setSingleLine(true);
+                  preview.setEllipsize(TextUtils.TruncateAt.END);
+                  LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+                  plp.setMargins(dp(20), 0, dp(20), 0);
+                  column.addView(preview, plp);
+
+                  LinearLayout keypad = new LinearLayout(this);
+                  keypad.setOrientation(LinearLayout.VERTICAL);
+                  keypad.setPadding(dp(10), dp(6), dp(10), dp(14));
+                  String[][] rows = {
+                          {"AC", "\u232B", "%", "\u00F7"},
+                          {"7", "8", "9", "\u00D7"},
+                          {"4", "5", "6", "\u2212"},
+                          {"1", "2", "3", "+"},
+                          {PALETTE, "0", ".", "="}
+                  };
+                  for (String[] r : rows) {
+                      LinearLayout row = new LinearLayout(this);
+                      row.setOrientation(LinearLayout.HORIZONTAL);
+                      for (String label : r) {
+                          TextView key = makeKey(label, typeOf(label));
+                          LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                          klp.setMargins(dp(5), dp(5), dp(5), dp(5));
+                          row.addView(key, klp);
+                      }
+                      keypad.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                  }
+                  column.addView(keypad, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.8f));
+
+                  setContentView(rootFrame);
+              }
+
+              private int typeOf(String label) {
+                  if ("=".equals(label)) {
+                      return T_EQ;
+                  }
+                  if (PALETTE.equals(label)) {
+                      return T_THEME;
+                  }
+                  if ("AC".equals(label) || "\u232B".equals(label) || "%".equals(label)) {
+                      return T_FUNC;
+                  }
+                  if (OPS.contains(label)) {
+                      return T_OP;
+                  }
+                  return T_NUM;
+              }
+
+              private TextView makeKey(final String label, int type) {
+                  TextView t = new TextView(this);
+                  t.setText(label);
+                  t.setGravity(Gravity.CENTER);
+                  float size = 28f;
+                  if (type == T_FUNC) {
+                      size = 22f;
+                  } else if (type == T_THEME) {
+                      size = 22f;
+                  } else if (type == T_EQ || type == T_OP) {
+                      size = 30f;
+                  }
+                  t.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
+                  t.setClickable(true);
+                  t.setOnClickListener(v -> {
+                      keyFeedback(v);
+                      onKey(label, v);
+                  });
+                  t.setOnTouchListener((v, ev) -> {
+                      int a = ev.getActionMasked();
+                      if (a == MotionEvent.ACTION_DOWN) {
+                          v.setAlpha(0.6f);
+                      } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                          v.setAlpha(1f);
+                      }
+                      return false;
+                  });
+                  keys.add(new KeyInfo(t, type, label));
+                  return t;
+              }
+
+              /* ------------------------------------------------------------- theme */
+
+              private void applyTheme() {
+                  int acc = THEME_COLORS[themeIndex];
+                  int bg = dark ? 0xFF121212 : 0xFFF9F9F9;
+                  int fg = dark ? 0xFFFFFFFF : 0xFF111827;
+                  int sub = dark ? 0xFF9CA3AF : 0xFF6B7280;
+                  int numBg = dark ? 0xFF222226 : 0xFFEDEFF2;
+                  int funcBg = dark ? 0xFF2F2F35 : 0xFFE0E3E8;
+                  int opBg = blend(bg, acc, dark ? 0.28f : 0.16f);
+
+                  rootFrame.setBackgroundColor(bg);
+                  getWindow().setBackgroundDrawable(new ColorDrawable(bg));
+                  try {
+                      getWindow().setStatusBarColor(bg);
+                      getWindow().setNavigationBarColor(bg);
+                      View decor = getWindow().getDecorView();
+                      int f = decor.getSystemUiVisibility();
+                      if (dark) {
+                          f &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                      } else {
+                          f |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                      }
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          if (dark) {
+                              f &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                          } else {
+                              f |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                          }
+                      }
+                      decor.setSystemUiVisibility(f);
+                  } catch (Throwable ignored) {
+                  }
+
+                  display.setTextColor(fg);
+                  preview.setTextColor(sub);
+                  menuBtn.setTextColor(fg);
+                  speaker.setBackground(roundBg(blend(bg, acc, 0.16f), 20f));
+                  speaker.setTextColor(fg);
+
+                  for (KeyInfo k : keys) {
+                      int kb;
+                      int kf;
+                      switch (k.type) {
+                          case T_OP:
+                              kb = opBg;
+                              kf = acc;
+                              break;
+                          case T_FUNC:
+                              kb = funcBg;
+                              kf = "AC".equals(k.label) ? 0xFFEF4444 : acc;
+                              break;
+                          case T_EQ:
+                              kb = acc;
+                              kf = 0xFFFFFFFF;
+                              break;
+                          case T_THEME:
+                              kb = funcBg;
+                              kf = fg;
+                              break;
+                          default:
+                              kb = numBg;
+                              kf = fg;
+                              break;
+                      }
+                      k.view.setBackground(roundBg(kb, 28f));
+                      k.view.setTextColor(kf);
+                  }
+
+                  applyCursorStyle(acc);
+                  if (splash != null) {
+                      splash.setBackgroundColor(bg);
+                  }
+              }
+
+              private void applyCursorStyle(int acc) {
+                  display.setHighlightColor((acc & 0x00FFFFFF) | 0x55000000);
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      try {
+                          GradientDrawable cursor = new GradientDrawable();
+                          cursor.setShape(GradientDrawable.RECTANGLE);
+                          cursor.setColor(acc);
+                          cursor.setSize(Math.max(1, dp(3f)), -1);
+                          display.setTextCursorDrawable(cursor);
+
+                          Drawable h = display.getTextSelectHandle();
+                          if (h != null) {
+                              Drawable t = h.mutate();
+                              t.setTint(acc);
+                              display.setTextSelectHandle(t);
+                          }
+                          Drawable hl = display.getTextSelectHandleLeft();
+                          if (hl != null) {
+                              Drawable t = hl.mutate();
+                              t.setTint(acc);
+                              display.setTextSelectHandleLeft(t);
+                          }
+                          Drawable hr = display.getTextSelectHandleRight();
+                          if (hr != null) {
+                              Drawable t = hr.mutate();
+                              t.setTint(acc);
+                              display.setTextSelectHandleRight(t);
+                          }
+                      } catch (Throwable ignored) {
+                      }
+                  }
+              }
+
+              /* ------------------------------------------------------------ splash */
+
+              private void showSplash() {
+                  int bg = dark ? 0xFF121212 : 0xFFF9F9F9;
+                  int fg = dark ? 0xFFFFFFFF : 0xFF111827;
+                  splash = new FrameLayout(this);
+                  splash.setBackgroundColor(bg);
+                  splash.setClickable(true);
+
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.setGravity(Gravity.CENTER_HORIZONTAL);
+
+                  TextView icon = new TextView(this);
+                  icon.setText("+  \u2212\n\u00D7  =");
+                  icon.setTextColor(Color.WHITE);
+                  icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f);
+                  icon.setTypeface(Typeface.DEFAULT_BOLD);
+                  icon.setGravity(Gravity.CENTER);
+                  GradientDrawable circle = new GradientDrawable();
+                  circle.setShape(GradientDrawable.OVAL);
+                  circle.setColor(GREEN);
+                  icon.setBackground(circle);
+                  col.addView(icon, new LinearLayout.LayoutParams(dp(104), dp(104)));
+
+                  TextView title = new TextView(this);
+                  title.setText("Calculator");
+                  title.setTextColor(fg);
+                  title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f);
+                  title.setTypeface(Typeface.DEFAULT_BOLD);
+                  LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  titleLp.topMargin = dp(20);
+                  col.addView(title, titleLp);
+
+                  splash.addView(col, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
+                  FrameLayout track = new FrameLayout(this);
+                  track.setBackground(roundBg(dark ? 0xFF2F2F35 : 0xFFE5E7EB, 3f));
+                  final View fill = new View(this);
+                  fill.setBackground(roundBg(GREEN, 3f));
+                  fill.setPivotX(0f);
+                  fill.setScaleX(0f);
+                  track.addView(fill, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  FrameLayout.LayoutParams trackLp = new FrameLayout.LayoutParams(dp(200), dp(5), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                  trackLp.bottomMargin = dp(64);
+                  splash.addView(track, trackLp);
+
+                  rootFrame.addView(splash, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
+                  va.setDuration(SPLASH_HOLD_MS);
+                  va.setInterpolator(new LinearInterpolator());
+                  va.addUpdateListener(a -> fill.setScaleX((Float) a.getAnimatedValue()));
+                  va.addListener(new AnimatorListenerAdapter() {
+                      @Override
+                      public void onAnimationEnd(Animator animation) {
+                          startSplashFade();
+                      }
+                  });
+                  va.start();
+                  ui.postDelayed(this::startSplashFade, SPLASH_HOLD_MS);
+              }
+
+              private void startSplashFade() {
+                  if (splashRemoved || splashFading) {
+                      return;
+                  }
+                  splashFading = true;
+                  if (splash == null) {
+                      removeSplash();
+                      return;
+                  }
+                  splash.animate().alpha(0f).setDuration(SPLASH_FADE_MS).withEndAction(this::removeSplash).start();
+                  ui.postDelayed(this::removeSplash, SPLASH_FADE_MS + 250L);
+              }
+
+              private void removeSplash() {
+                  if (splashRemoved) {
+                      return;
+                  }
+                  splashRemoved = true;
+                  try {
+                      rootFrame.removeView(splash);
+                  } catch (Throwable ignored) {
+                  }
+                  display.setCursorVisible(true);
+                  display.requestFocus();
+              }
+
+              /* ----------------------------------------------------- key handling */
+
+              private void keyFeedback(View v) {
+                  if (soundOn && audio != null) {
+                      try {
+                          audio.playSoundEffect(AudioManager.FX_KEY_CLICK);
+                      } catch (Throwable ignored) {
+                      }
+                  }
+                  if (vibrationOn) {
+                      vibrateTap(v);
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private void vibrateTap(View v) {
+                  boolean done = false;
+                  try {
+                      done = v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                  } catch (Throwable ignored) {
+                  }
+                  if (!done) {
+                      try {
+                          Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                          if (vib != null && vib.hasVibrator()) {
+                              if (Build.VERSION.SDK_INT >= 26) {
+                                  vib.vibrate(VibrationEffect.createOneShot(15, VibrationEffect.DEFAULT_AMPLITUDE));
+                              } else {
+                                  vib.vibrate(15L);
+                              }
+                          }
+                      } catch (Throwable ignored) {
+                      }
+                  }
+              }
+
+              private void onKey(String label, View anchor) {
+                  if ("AC".equals(label)) {
+                      clearAll();
+                  } else if ("\u232B".equals(label)) {
+                      backspace();
+                  } else if ("=".equals(label)) {
+                      equalsPressed();
+                  } else if (PALETTE.equals(label)) {
+                      showThemeMenu(anchor);
+                  } else {
+                      input(label);
+                  }
+              }
+
+              private void clearAll() {
+                  justEvaluated = false;
+                  display.getText().clear();
+                  preview.setText("");
+              }
+
+              private void backspace() {
+                  justEvaluated = false;
+                  Editable e = display.getText();
+                  int s = Math.max(0, display.getSelectionStart());
+                  int en = Math.max(0, display.getSelectionEnd());
+                  if (s > en) {
+                      int x = s;
+                      s = en;
+                      en = x;
+                  }
+                  if (s != en) {
+                      e.delete(s, en);
+                      display.setSelection(Math.min(display.length(), s));
+                  } else if (s > 0) {
+                      e.delete(s - 1, s);
+                      display.setSelection(Math.min(display.length(), s - 1));
+                  }
+              }
+
+              private void input(String t) {
+                  Editable e = display.getText();
+                  int s = Math.max(0, display.getSelectionStart());
+                  int en = Math.max(0, display.getSelectionEnd());
+                  if (s > en) {
+                      int x = s;
+                      s = en;
+                      en = x;
+                  }
+                  char c0 = t.charAt(0);
+                  boolean isDigit = c0 >= '0' && c0 <= '9';
+                  boolean isDot = c0 == '.';
+                  boolean isOp = isOpChar(c0);
+
+                  if (justEvaluated) {
+                      justEvaluated = false;
+                      if (isDigit || isDot) {
+                          e.clear();
+                          s = 0;
+                          en = 0;
+                      }
+                  }
+
+                  String cur = e.toString();
+                  s = Math.min(s, cur.length());
+                  en = Math.min(en, cur.length());
+                  char prev = s > 0 ? cur.charAt(s - 1) : '\0';
+                  String ins = t;
+
+                  if (isOp) {
+                      boolean minus = c0 == '\u2212';
+                      if (prev == '\0') {
+                          if (!minus) {
+                              return;
+                          }
+                      } else if (isOpChar(prev)) {
+                          if (minus && (prev == '\u00D7' || prev == '\u00F7')) {
+                              // unary minus after multiply / divide is allowed
+                          } else {
+                              if (s - 1 == 0) {
+                                  return;
+                              }
+                              s = s - 1;
+                          }
+                      }
+                  } else if (isDot) {
+                      int l = s;
+                      while (l > 0 && isNumChar(cur.charAt(l - 1))) {
+                          l--;
+                      }
+                      int r = en;
+                      while (r < cur.length() && isNumChar(cur.charAt(r))) {
+                          r++;
+                      }
+                      String seg = cur.substring(l, s) + cur.substring(en, r);
+                      if (seg.indexOf('.') >= 0) {
+                          return;
+                      }
+                      if (s == l) {
+                          ins = "0.";
+                      }
+                  } else if (c0 == '%') {
+                      if (!(Character.isDigit(prev) || prev == '%')) {
+                          return;
+                      }
+                  } else {
+                      if (prev == '%') {
+                          return;
+                      }
+                  }
+
+                  e.replace(s, en, ins);
+                  display.setSelection(Math.min(display.length(), s + ins.length()));
+              }
+
+              private void equalsPressed() {
+                  String ex = trimTrailing(display.getText().toString());
+                  if (ex.isEmpty()) {
+                      return;
+                  }
+                  try {
+                      Eval ev = new Eval(ex);
+                      BigDecimal r = ev.evaluate();
+                      String out = format(r, ev.usedDivision);
+                      display.setText(out);
+                      display.setSelection(display.length());
+                      justEvaluated = true;
+                      preview.setText("");
+                  } catch (ArithmeticException ae) {
+                      Toast.makeText(this, "Cannot divide by 0", Toast.LENGTH_SHORT).show();
+                  } catch (RuntimeException re) {
+                      Toast.makeText(this, "Invalid expression", Toast.LENGTH_SHORT).show();
+                  }
+              }
+
+              private void onExpressionChanged() {
+                  if (display == null || speaker == null || preview == null) {
+                      return;
+                  }
+                  String t = display.getText().toString();
+                  speaker.setVisibility(t.isEmpty() ? View.INVISIBLE : View.VISIBLE);
+                  int len = t.length();
+                  float sp = len <= 10 ? 44f : (len <= 16 ? 38f : (len <= 24 ? 32f : 26f));
+                  if (sp != lastSp) {
+                      lastSp = sp;
+                      display.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+                  }
+                  updatePreview(t);
+              }
+
+              private void updatePreview(String t) {
+                  String ex = trimTrailing(t);
+                  if (!hasOperator(ex)) {
+                      preview.setText("");
+                      return;
+                  }
+                  try {
+                      Eval ev = new Eval(ex);
+                      BigDecimal r = ev.evaluate();
+                      preview.setText(format(r, ev.usedDivision));
+                  } catch (ArithmeticException ae) {
+                      preview.setText("Cannot divide by 0");
+                  } catch (RuntimeException re) {
+                      preview.setText("");
+                  }
+              }
+
+              private static String trimTrailing(String t) {
+                  int end = t.length();
+                  while (end > 0 && isOpChar(t.charAt(end - 1))) {
+                      end--;
+                  }
+                  return t.substring(0, end);
+              }
+
+              private static boolean hasOperator(String ex) {
+                  for (int i = 0; i < ex.length(); i++) {
+                      char c = ex.charAt(i);
+                      if (c == '%' || c == '+' || c == '\u00D7' || c == '\u00F7') {
+                          return true;
+                      }
+                      if (c == '\u2212' && i > 0) {
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              private static String format(BigDecimal r, boolean division) {
+                  if (division) {
+                      r = r.round(new MathContext(15, RoundingMode.HALF_UP));
+                  }
+                  r = r.stripTrailingZeros();
+                  if (r.signum() == 0) {
+                      return "0";
+                  }
+                  return r.toPlainString().replace('-', '\u2212');
+              }
+
+              /* ------------------------------------------------- BigDecimal maths */
+
+              private static final class Eval {
+                  private final String s;
+                  private int pos = 0;
+                  boolean usedDivision = false;
+
+                  Eval(String s) {
+                      this.s = s;
+                  }
+
+                  BigDecimal evaluate() {
+                      BigDecimal v = parseExpr();
+                      if (pos != s.length()) {
+                          throw new IllegalArgumentException("syntax");
+                      }
+                      return v;
+                  }
+
+                  private char peek() {
+                      return pos < s.length() ? s.charAt(pos) : '\0';
+                  }
+
+                  private BigDecimal parseExpr() {
+                      BigDecimal v = parseTerm();
+                      while (true) {
+                          char c = peek();
+                          if (c == '+') {
+                              pos++;
+                              v = v.add(parseTerm());
+                          } else if (c == '\u2212' || c == '-') {
+                              pos++;
+                              v = v.subtract(parseTerm());
+                          } else {
+                              break;
+                          }
+                      }
+                      return v;
+                  }
+
+                  private BigDecimal parseTerm() {
+                      BigDecimal v = parseFactor();
+                      while (true) {
+                          char c = peek();
+                          if (c == '\u00D7') {
+                              pos++;
+                              v = v.multiply(parseFactor());
+                          } else if (c == '\u00F7') {
+                              pos++;
+                              BigDecimal d = parseFactor();
+                              usedDivision = true;
+                              v = v.divide(d, MathContext.DECIMAL128);
+                          } else {
+                              break;
+                          }
+                      }
+                      return v;
+                  }
+
+                  private BigDecimal parseFactor() {
+                      char c = peek();
+                      if (c == '+') {
+                          pos++;
+                          return parseFactor();
+                      }
+                      if (c == '\u2212' || c == '-') {
+                          pos++;
+                          return parseFactor().negate();
+                      }
+                      BigDecimal v = parseNumber();
+                      while (peek() == '%') {
+                          pos++;
+                          v = v.movePointLeft(2);
+                      }
+                      return v;
+                  }
+
+                  private BigDecimal parseNumber() {
+                      int start = pos;
+                      boolean dot = false;
+                      while (pos < s.length()) {
+                          char c = s.charAt(pos);
+                          if (c >= '0' && c <= '9') {
+                              pos++;
+                          } else if (c == '.' && !dot) {
+                              dot = true;
+                              pos++;
+                          } else {
+                              break;
+                          }
+                      }
+                      if (start == pos) {
+                          throw new IllegalArgumentException("number");
+                      }
+                      String tok = s.substring(start, pos);
+                      if (".".equals(tok)) {
+                          throw new IllegalArgumentException("number");
+                      }
+                      return new BigDecimal(tok);
+                  }
+              }
+
+              /* -------------------------------------------------------- menus / TTS */
+
+              private Context popupContext() {
+                  return new ContextThemeWrapper(this, dark ? android.R.style.Theme_Material_NoActionBar : android.R.style.Theme_Material_Light_NoActionBar);
+              }
+
+              private void showMainMenu() {
+                  PopupMenu pm = new PopupMenu(popupContext(), menuBtn);
+                  Menu m = pm.getMenu();
+                  m.add(0, 1, 0, dark ? "Light Mode" : "Dark Mode");
+                  m.add(0, 2, 1, soundOn ? "Sound: On" : "Sound: Off");
+                  m.add(0, 3, 2, vibrationOn ? "Vibration: On" : "Vibration: Off");
+                  pm.setOnMenuItemClickListener(item -> {
+                      int id = item.getItemId();
+                      if (id == 1) {
+                          dark = !dark;
+                          prefs.edit().putBoolean("dark", dark).apply();
+                          applyTheme();
+                      } else if (id == 2) {
+                          soundOn = !soundOn;
+                          prefs.edit().putBoolean("sound", soundOn).apply();
+                      } else if (id == 3) {
+                          vibrationOn = !vibrationOn;
+                          prefs.edit().putBoolean("vibration", vibrationOn).apply();
+                          if (vibrationOn) {
+                              vibrateTap(menuBtn);
+                          }
+                      }
+                      return true;
+                  });
+                  pm.show();
+              }
+
+              private void showThemeMenu(View anchor) {
+                  PopupMenu pm = new PopupMenu(popupContext(), anchor);
+                  Menu m = pm.getMenu();
+                  for (int i = 0; i < THEME_NAMES.length; i++) {
+                      SpannableString ss = new SpannableString("\u25CF  " + THEME_NAMES[i]);
+                      ss.setSpan(new ForegroundColorSpan(THEME_COLORS[i]), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                      m.add(0, 10 + i, i, ss);
+                  }
+                  pm.setOnMenuItemClickListener(item -> {
+                      int idx = item.getItemId() - 10;
+                      if (idx >= 0 && idx < THEME_COLORS.length) {
+                          themeIndex = idx;
+                          prefs.edit().putInt("theme", themeIndex).apply();
+                          applyTheme();
+                      }
+                      return true;
+                  });
+                  pm.show();
+              }
+
+              private void initTts() {
+                  try {
+                      tts = new TextToSpeech(getApplicationContext(), status -> {
+                          if (status == TextToSpeech.SUCCESS && tts != null) {
+                              try {
+                                  tts.setLanguage(Locale.getDefault());
+                              } catch (Throwable ignored) {
+                              }
+                              ttsReady = true;
+                          }
+                      });
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              private static String spoken(String s) {
+                  StringBuilder sb = new StringBuilder();
+                  for (int i = 0; i < s.length(); i++) {
+                      char c = s.charAt(i);
+                      switch (c) {
+                          case '+':
+                              sb.append(" plus ");
+                              break;
+                          case '\u2212':
+                              sb.append(" minus ");
+                              break;
+                          case '\u00D7':
+                              sb.append(" times ");
+                              break;
+                          case '\u00F7':
+                              sb.append(" divided by ");
+                              break;
+                          case '%':
+                              sb.append(" percent ");
+                              break;
+                          case '.':
+                              sb.append(" point ");
+                              break;
+                          default:
+                              sb.append(c);
+                              break;
+                      }
+                  }
+                  return sb.toString();
+              }
+
+              private void speakNow() {
+                  String ex = display.getText().toString();
+                  if (ex.isEmpty()) {
+                      return;
+                  }
+                  if (tts == null || !ttsReady) {
+                      Toast.makeText(this, "Speech is not ready", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  String say = spoken(ex);
+                  String res = preview.getText().toString();
+                  if (!res.isEmpty()) {
+                      say = say + " equals " + spoken(res);
+                  }
+                  tts.speak(say, TextToSpeech.QUEUE_FLUSH, null, "calc_speak");
+              }
+          }
+          JAVA_EOF
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDKM="$(command -v sdkmanager || true)"
+          if [ -z "$SDKM" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [ -n "$SDKM" ]; then
+            yes | "$SDKM" --licenses > /dev/null || true
+          fi
+
+      - name: Build debug APK
+        working-directory: native-calculator
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pure-Native-Calculator
+          path: native-calculator/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
